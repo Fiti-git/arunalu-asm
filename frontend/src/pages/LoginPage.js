@@ -12,8 +12,9 @@ import {
   useMediaQuery,
   useTheme,
 } from '@mui/material';
+import API_BASE_URL from 'utils/apiBase';
 
-const API_BASE = process.env.REACT_APP_API_URL || 'http://123.231.60.24:1605';
+const API_BASE = API_BASE_URL;
 
 const LoginPage = () => {
   const [username, setUsername] = useState('');

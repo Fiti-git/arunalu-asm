@@ -11,8 +11,9 @@ import PersonOffIcon from '@mui/icons-material/PersonOff';
 import PersonIcon from '@mui/icons-material/Person';
 import CloseIcon from '@mui/icons-material/Close';
 import api from 'utils/api';
+import API_BASE_URL from 'utils/apiBase';
 
-const BASE_URL = process.env.REACT_APP_API_URL || 'http://123.231.60.24:1605';
+const BASE_URL = API_BASE_URL;
 
 const COLORS = ['#3b5bdb', '#1098ad', '#37b24d', '#f59f00', '#e64980', '#7048e8', '#d6336c', '#0ca678'];
 const getColor = (name = '') => {

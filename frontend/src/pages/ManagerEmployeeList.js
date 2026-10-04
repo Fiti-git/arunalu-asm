@@ -22,8 +22,9 @@ import api from 'utils/api';
 import { PageHeader } from 'components/ui';
 import { pickAvatarColor } from 'theme/tokens';
 import EmployeeStatusControl from 'components/EmployeeStatusControl';
+import API_BASE_URL from 'utils/apiBase';
 
-const BASE_URL = process.env.REACT_APP_API_URL || '';
+const BASE_URL = API_BASE_URL;
 
 const getInitials = (name) =>
   (name || '?').split(' ').slice(0, 2).map((n) => n[0]).join('').toUpperCase();

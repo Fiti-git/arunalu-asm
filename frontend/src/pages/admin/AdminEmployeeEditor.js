@@ -28,8 +28,9 @@ import api from 'utils/api';
 import { PageHeader, SectionLabel, SearchInput, DataTable } from 'components/ui';
 import { pickAvatarColor } from 'theme/tokens';
 import EmployeeStatusControl from 'components/EmployeeStatusControl';
+import API_BASE_URL from 'utils/apiBase';
 
-const BASE_URL = process.env.REACT_APP_API_URL || 'http://123.231.60.24:1605';
+const BASE_URL = API_BASE_URL;
 
 // ─── Validation ──────────────────────────────────────────────────────────────
 const step1Schema = yup.object({
