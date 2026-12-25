@@ -29,6 +29,18 @@ import { PageHeader, DataTable, applyClientFilters } from 'components/ui';
  * ─────────────────────────────────────────────────────────────────────────── */
 
 const num = (v) => (v == null || v === '' ? 0 : Number(v));
+
+// What stops payroll running for one employee. Bank details are only required
+// when they are paid by transfer — an employee paid in cash legitimately has
+// no account, so flagging it would be noise.
+const employeeGaps = (r) => {
+  const gaps = [];
+  if (!num(r.basic_salary)) gaps.push('salary');
+  if (!r.epf_number) gaps.push('EPF no.');
+  if (!r.bank_account_no) gaps.push('bank a/c');
+  return gaps;
+};
+
 const money = (v) => num(v).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 // ─── Field renderers ────────────────────────────────────────────────────────
@@ -243,6 +255,146 @@ const RESOURCES = [
     ],
   },
   {
+    // Employee payroll readiness. Read-only here on purpose: these fields are
+    // owned by the employee record and the financial profile, so this tab
+    // reports what is missing and links out rather than offering a second
+    // place to edit the same data and quietly diverge.
+    key: 'employees',
+    label: 'Employees',
+    endpoint: '/payroll/financial-profiles/',
+    idKey: 'employee_id',
+    title: (r) => r.fullname,
+    why: 'Every employee needs a salary, EPF number and bank account before payroll can be run for them.',
+    noCreate: true,
+    noDelete: true,
+    readOnly: true,
+    outletFilter: true,
+    outletParam: 'outlet_id',
+    // "Ready" means nothing required is missing — that is the number that
+    // matters, not the headcount.
+    countRows: (rows) => rows.filter((r) => !employeeGaps(r).length).length,
+    fields: [],
+    columns: [
+      { key: 'empcode', label: 'Code', width: 90, sortKey: 'empcode', filterKey: 'f_empcode', filterType: 'text' },
+      { key: 'fullname', label: 'Employee', width: 200, sortKey: 'fullname', filterKey: 'f_fullname', filterType: 'text' },
+      {
+        key: 'role', label: 'Role', width: 130, sortKey: 'role', filterKey: 'f_role', filterType: 'text',
+        render: (r) => (r.role
+          ? <Chip size="small" variant="outlined" label={r.role} />
+          : <Typography variant="caption" color="text.disabled">—</Typography>),
+      },
+      { key: 'primary_outlet_name', label: 'Outlet', width: 140, sortKey: 'primary_outlet_name', filterKey: 'f_outlet', filterType: 'text' },
+      {
+        key: 'basic_salary', label: 'Basic', width: 110, align: 'right', sortKey: 'basic_salary',
+        render: (r) => (num(r.basic_salary)
+          ? money(r.basic_salary)
+          : <Typography variant="caption" color="error.main" fontWeight={600}>missing</Typography>),
+      },
+      {
+        key: 'epf_number', label: 'EPF No.', width: 120, sortKey: 'epf_number', filterKey: 'f_epf', filterType: 'text',
+        render: (r) => (r.epf_number
+          ? <Typography variant="caption">{r.epf_number}</Typography>
+          : <Typography variant="caption" color="error.main" fontWeight={600}>missing</Typography>),
+      },
+      {
+        key: 'bank_account_no', label: 'Bank A/C', width: 150, sortKey: 'bank_account_no',
+        render: (r) => (r.bank_account_no
+          ? <Typography variant="caption">{r.bank_account_no}</Typography>
+          : <Typography variant="caption" color="error.main" fontWeight={600}>missing</Typography>),
+      },
+      {
+        key: '_gaps', label: 'Payroll Ready', width: 230,
+        render: (r) => {
+          const gaps = employeeGaps(r);
+          return gaps.length === 0
+            ? <Chip size="small" color="success" label="Ready" sx={{ fontWeight: 600 }} />
+            : (
+              <Tooltip title={`Missing: ${gaps.join(', ')}`}>
+                <Chip
+                  size="small" color="error" variant="outlined"
+                  label={`${gaps.length} missing: ${gaps.join(', ')}`}
+                  sx={{ fontWeight: 600, maxWidth: 220 }}
+                />
+              </Tooltip>
+            );
+        },
+      },
+    ],
+  },
+  {
+    // Unlike the other resources this is per-employee, not a small rule list:
+    // the endpoint returns every active employee, with `configured` false when
+    // no schedule row exists (the engine then silently assumes 8h Mon–Fri /
+    // 6h Sat). So "empty" here means none configured, not zero rows — readiness
+    // counts configured employees via countRows below.
+    key: 'work-schedules',
+    label: 'Work Schedules',
+    endpoint: '/payroll/work-schedules/',
+    idKey: 'employee_id',
+    title: (r) => r.fullname,
+    why: 'Employees without a schedule default to 8h Mon–Fri / 6h Sat, which changes OT and gross pay.',
+    noCreate: true,       // schedules are upserted per employee, never created ad hoc
+    noDelete: true,
+    upsertById: true,     // PUT /work-schedules/<employee_id>/
+    outletFilter: true,
+    countRows: (rows) => rows.filter((r) => r.configured).length,
+    empty: {
+      mon_hours: 8, tue_hours: 8, wed_hours: 8, thu_hours: 8,
+      fri_hours: 8, sat_hours: 6, sun_hours: 0,
+      ot_multiplier: 1.5, holiday_multiplier: 2,
+    },
+    fields: [
+      { key: 'mon_hours', label: 'Mon', type: 'number', required: true, step: 0.5 },
+      { key: 'tue_hours', label: 'Tue', type: 'number', required: true, step: 0.5 },
+      { key: 'wed_hours', label: 'Wed', type: 'number', required: true, step: 0.5 },
+      { key: 'thu_hours', label: 'Thu', type: 'number', required: true, step: 0.5 },
+      { key: 'fri_hours', label: 'Fri', type: 'number', required: true, step: 0.5 },
+      { key: 'sat_hours', label: 'Sat', type: 'number', required: true, step: 0.5 },
+      { key: 'sun_hours', label: 'Sun', type: 'number', required: true, step: 0.5 },
+      { key: 'ot_multiplier', label: 'OT Multiplier', type: 'number', required: true, step: 0.1 },
+      { key: 'holiday_multiplier', label: 'Holiday Multiplier', type: 'number', required: true, step: 0.1 },
+    ],
+    validate: (form) => {
+      const total = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
+        .reduce((a, d) => a + num(form[`${d}_hours`]), 0);
+      if (total <= 0) return 'A schedule must have at least some working hours.';
+      if (total > 84) return `Weekly total is ${total}h — that exceeds 84h (12h every day). Check the values.`;
+      for (const d of ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']) {
+        if (num(form[`${d}_hours`]) > 24) return 'A single day cannot exceed 24 hours.';
+        if (num(form[`${d}_hours`]) < 0) return 'Hours cannot be negative.';
+      }
+      if (num(form.ot_multiplier) <= 0 || num(form.holiday_multiplier) <= 0) {
+        return 'Multipliers must be greater than zero.';
+      }
+      return null;
+    },
+    columns: [
+      { key: 'empcode', label: 'Code', width: 90, sortKey: 'empcode', filterKey: 'f_empcode', filterType: 'text' },
+      { key: 'fullname', label: 'Employee', width: 190, sortKey: 'fullname', filterKey: 'f_fullname', filterType: 'text' },
+      { key: 'primary_outlet_name', label: 'Outlet', width: 140, sortKey: 'primary_outlet_name', filterKey: 'f_outlet', filterType: 'text' },
+      ...[['mon_hours', 'Mon'], ['tue_hours', 'Tue'], ['wed_hours', 'Wed'], ['thu_hours', 'Thu'],
+        ['fri_hours', 'Fri'], ['sat_hours', 'Sat'], ['sun_hours', 'Sun']].map(([k, label]) => ({
+        key: k, label, width: 62, align: 'center', sortKey: k,
+        render: (r) => (num(r[k]) === 0
+          ? <Typography variant="caption" color="text.disabled">off</Typography>
+          : <Typography variant="body2">{num(r[k])}</Typography>),
+      })),
+      {
+        key: '_weekly', label: 'Week', width: 80, align: 'right',
+        render: (r) => (
+          <Typography variant="body2" fontWeight={600}>
+            {['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
+              .reduce((a, d) => a + num(r[`${d}_hours`]), 0)}h
+          </Typography>
+        ),
+      },
+      {
+        key: 'ot_multiplier', label: 'OT ×', width: 70, align: 'center',
+        render: (r) => `${num(r.ot_multiplier)}×`,
+      },
+    ],
+  },
+  {
     key: 'epf-zones',
     label: 'EPF Zones',
     endpoint: '/payroll/lookups/epf-zones/',
@@ -278,6 +430,10 @@ export default function PayrollSetup() {
   const [columnFilters, setColumnFilters] = useState({});
   const [sortBy, setSortBy] = useState({ key: '', dir: 'asc' });
 
+  // Outlet scoping, used only by per-employee resources (work schedules).
+  const [outlets, setOutlets] = useState([]);
+  const [outletId, setOutletId] = useState('all');
+
   const resource = RESOURCES[tab];
 
   // Load every resource once so the readiness strip is accurate for all tabs,
@@ -288,10 +444,16 @@ export default function PayrollSetup() {
     const next = {}; const nextCounts = {}; const failed = [];
     await Promise.all(RESOURCES.map(async (r) => {
       try {
-        const res = await api.get(r.endpoint);
+        const res = await api.get(r.endpoint, {
+          params: r.outletFilter && outletId !== 'all'
+            ? { [r.outletParam || 'outlet']: outletId }
+            : undefined,
+        });
         const rows = Array.isArray(res.data) ? res.data : (res.data?.results || []);
         next[r.key] = rows;
-        nextCounts[r.key] = rows.filter((x) => x.is_active !== false).length;
+        nextCounts[r.key] = r.countRows
+          ? r.countRows(rows)
+          : rows.filter((x) => x.is_active !== false).length;
       } catch {
         next[r.key] = [];
         nextCounts[r.key] = null; // null = could not load, distinct from 0
@@ -301,9 +463,15 @@ export default function PayrollSetup() {
     setData(next); setCounts(nextCounts);
     if (failed.length) setError(`Could not load: ${failed.join(', ')}.`);
     setLoading(false);
-  }, []);
+  }, [outletId]);
 
   useEffect(() => { fetchAll(); }, [fetchAll]);
+
+  useEffect(() => {
+    api.get('/api/outlets/')
+      .then((res) => setOutlets(Array.isArray(res.data) ? res.data : (res.data?.results || [])))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => { setPage(1); setColumnFilters({}); setSortBy({ key: '', dir: 'asc' }); }, [tab]);
 
@@ -333,7 +501,14 @@ export default function PayrollSetup() {
       const raw = row[f.key];
       form[f.key] = raw && typeof raw === 'object' ? raw.id : raw ?? resource.empty[f.key];
     }
-    setDialog({ resourceKey: resource.key, isNew: false, form });
+    setDialog({
+      resourceKey: resource.key,
+      isNew: false,
+      form,
+      subtitle: resource.upsertById
+        ? `${row.fullname}${row.empcode ? ` · ${row.empcode}` : ''}${row.configured ? '' : ' · currently on default hours'}`
+        : undefined,
+    });
   };
 
   const updateField = (key, value) =>
@@ -360,8 +535,15 @@ export default function PayrollSetup() {
       for (const f of def.fields) {
         if (f.type === 'number' && payload[f.key] === '') payload[f.key] = null;
       }
-      if (id) await api.patch(`${def.endpoint}${id}/`, payload);
-      else await api.post(def.endpoint, payload);
+      if (def.upsertById) {
+        // Per-employee upsert: the row always exists conceptually, so PUT to
+        // the employee id whether or not a schedule has been saved before.
+        await api.put(`${def.endpoint}${id}/`, payload);
+      } else if (id) {
+        await api.patch(`${def.endpoint}${id}/`, payload);
+      } else {
+        await api.post(def.endpoint, payload);
+      }
       setDialog(null);
       await fetchAll();
     } catch (err) {
@@ -386,22 +568,40 @@ export default function PayrollSetup() {
     }
   };
 
-  const columns = useMemo(() => ([
+  const columns = useMemo(() => (resource.readOnly ? resource.columns : [
     ...resource.columns,
+    // Per-employee resources report "Configured" vs "Default" instead of
+    // active/inactive — an unconfigured row is a silent default, not a disabled
+    // record, and that distinction is the point of the column.
+    resource.upsertById
+      ? {
+        key: 'configured', label: 'Status', width: 120, align: 'center', sortKey: 'configured',
+        filterKey: 'f_configured', filterType: 'bool',
+        boolLabels: { true: 'Configured', false: 'Default' },
+        render: (r) => (
+          <Chip
+            size="small"
+            label={r.configured ? 'Configured' : 'Default'}
+            color={r.configured ? 'success' : 'warning'}
+            variant={r.configured ? 'filled' : 'outlined'}
+            sx={{ fontWeight: 600 }}
+          />
+        ),
+      }
+      : {
+        key: 'is_active', label: 'Status', width: 110, align: 'center', sortKey: 'is_active',
+        render: (r) => (
+          <Chip
+            size="small"
+            label={r.is_active === false ? 'Inactive' : 'Active'}
+            color={r.is_active === false ? 'default' : 'success'}
+            variant={r.is_active === false ? 'outlined' : 'filled'}
+            sx={{ fontWeight: 600 }}
+          />
+        ),
+      },
     {
-      key: 'is_active', label: 'Status', width: 110, align: 'center', sortKey: 'is_active',
-      render: (r) => (
-        <Chip
-          size="small"
-          label={r.is_active === false ? 'Inactive' : 'Active'}
-          color={r.is_active === false ? 'default' : 'success'}
-          variant={r.is_active === false ? 'outlined' : 'filled'}
-          sx={{ fontWeight: 600 }}
-        />
-      ),
-    },
-    {
-      key: '_actions', label: '', width: 90, align: 'center',
+      key: '_actions', label: '', width: resource.noDelete ? 60 : 90, align: 'center',
       render: (r) => (
         <Box sx={{ display: 'flex', gap: 0.25, justifyContent: 'center' }}>
           <Tooltip title="Edit">
@@ -409,11 +609,13 @@ export default function PayrollSetup() {
               <EditIcon fontSize="small" />
             </IconButton>
           </Tooltip>
-          <Tooltip title="Deactivate">
-            <IconButton size="small" color="error" onClick={() => remove(r)}>
-              <DeleteIcon fontSize="small" />
-            </IconButton>
-          </Tooltip>
+          {!resource.noDelete && (
+            <Tooltip title="Deactivate">
+              <IconButton size="small" color="error" onClick={() => remove(r)}>
+                <DeleteIcon fontSize="small" />
+              </IconButton>
+            </Tooltip>
+          )}
         </Box>
       ),
     },
@@ -519,18 +721,49 @@ export default function PayrollSetup() {
         </Tabs>
 
         <Box sx={{ p: 2, display: 'flex', flexDirection: 'column', gap: 1.5 }}>
-          <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2 }}>
+          <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, flexWrap: 'wrap' }}>
             <Typography variant="caption" color="text.secondary">{resource.why}</Typography>
-            <Button
-              variant="contained"
-              size="small"
-              startIcon={<AddIcon />}
-              onClick={openNew}
-              disabled={Boolean(resource.dependsOn) && !(data[resource.dependsOn] || []).length}
-            >
-              Add {resource.label.replace(/s$/, '')}
-            </Button>
+            <Box sx={{ display: 'flex', gap: 1.5, alignItems: 'center' }}>
+              {resource.outletFilter && (
+                <TextField
+                  select size="small" label="Outlet" value={outletId}
+                  onChange={(e) => setOutletId(e.target.value)}
+                  sx={{ minWidth: 180 }}
+                >
+                  <MenuItem value="all">All Outlets</MenuItem>
+                  {outlets.map((o) => <MenuItem key={o.id} value={o.id}>{o.name}</MenuItem>)}
+                </TextField>
+              )}
+              {!resource.noCreate && (
+                <Button
+                  variant="contained"
+                  size="small"
+                  startIcon={<AddIcon />}
+                  onClick={openNew}
+                  disabled={Boolean(resource.dependsOn) && !(data[resource.dependsOn] || []).length}
+                >
+                  Add {resource.label.replace(/s$/, '')}
+                </Button>
+              )}
+            </Box>
           </Box>
+
+          {/* Employee readiness breakdown — which gap blocks how many people,
+              so the biggest fix is obvious before opening the table. */}
+          {resource.readOnly && rows.length > 0 && (() => {
+            const ready = rows.filter((r) => !employeeGaps(r).length).length;
+            const noSalary = rows.filter((r) => !num(r.basic_salary)).length;
+            const noEpf = rows.filter((r) => !r.epf_number).length;
+            const noBank = rows.filter((r) => !r.bank_account_no).length;
+            return (
+              <Alert severity={ready === rows.length ? 'success' : 'warning'} sx={{ alignItems: 'center' }}>
+                <strong>{ready}</strong> of <strong>{rows.length}</strong> employees are payroll-ready
+                {ready !== rows.length && (
+                  <> — missing salary: <strong>{noSalary}</strong> · missing EPF no.: <strong>{noEpf}</strong> · missing bank a/c: <strong>{noBank}</strong></>
+                )}
+              </Alert>
+            );
+          })()}
 
           {resource.dependsOn && !(data[resource.dependsOn] || []).length && (
             <Alert severity="info">
@@ -569,10 +802,34 @@ export default function PayrollSetup() {
           return (
             <>
               <DialogTitle sx={{ pb: 1 }}>
-                {dialog.isNew ? `New ${def.label.replace(/s$/, '')}` : `Edit ${def.label.replace(/s$/, '')}`}
+                {dialog.isNew
+                  ? `New ${def.label.replace(/s$/, '')}`
+                  : `Edit ${def.label.replace(/s$/, '')}`}
+                {dialog.subtitle && (
+                  <Typography variant="body2" color="text.secondary" sx={{ mt: 0.3 }}>
+                    {dialog.subtitle}
+                  </Typography>
+                )}
               </DialogTitle>
               <DialogContent dividers>
                 {dialogError && <Alert severity="error" sx={{ mb: 2 }}>{dialogError}</Alert>}
+                {def.upsertById && (
+                  <Alert
+                    severity={
+                      ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
+                        .reduce((a, d) => a + num(dialog.form[`${d}_hours`]), 0) > 60
+                        ? 'warning' : 'info'
+                    }
+                    sx={{ mb: 2 }}
+                  >
+                    Weekly total:{' '}
+                    <strong>
+                      {['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
+                        .reduce((a, d) => a + num(dialog.form[`${d}_hours`]), 0)}h
+                    </strong>
+                    {' — hours above this are treated as overtime.'}
+                  </Alert>
+                )}
                 <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 1.5, pt: 0.5 }}>
                   {fields.map((f) => (
                     <Box key={f.key} sx={{ gridColumn: f.type === 'bool' || f.full ? '1 / -1' : 'auto' }}>

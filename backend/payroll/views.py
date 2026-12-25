@@ -1148,6 +1148,10 @@ def _row_for_employee(e):
         "epf_com_per": float(e.epf_com_per) if e.epf_com_per is not None else 12.0,
         "etf_com_per": float(e.etf_com_per) if e.etf_com_per is not None else 3.0,
         "primary_outlet_name": e.primary_outlet.name if e.primary_outlet_id else None,
+        # Role drives nothing in the payroll engine, but the setup screen lists
+        # it so gaps can be reviewed per role (e.g. "every DSR is missing a
+        # bank account"). Prefetched by the caller to avoid a query per row.
+        "role": (e.user.groups.all()[0].name if e.user_id and e.user.groups.all() else ""),
         **fp_vals,
     }
 
@@ -1159,7 +1163,8 @@ def financial_profile_list(request):
     gate = _gate(request)
     if gate: return gate
     qs = (Employee.objects.filter(is_active=True)
-          .select_related("primary_outlet", "financial_profile")
+          .select_related("primary_outlet", "financial_profile", "user")
+          .prefetch_related("user__groups")
           .order_by("fullname"))
     outlet_id = request.GET.get("outlet_id")
     if outlet_id:

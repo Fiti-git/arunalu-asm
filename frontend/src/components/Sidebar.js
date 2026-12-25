@@ -323,14 +323,21 @@ function Sidebar({ sidebarOpen, onClose }) {
     },
   ];
 
-  // Payroll is not ready for client use yet — hide the whole group from every
-  // role until the rule tables (allowance types, bonus tiers, APIT slabs,
-  // work schedules) are seeded and payroll runs have been verified.
-  // Flip to false to restore the menu; routes themselves are left untouched.
-  const HIDE_PAYROLL_MENU = true;
+  // Payroll is not ready for client use yet, so the Payroll group is hidden
+  // except for the entries listed here. Payroll Setup is visible because the
+  // rule tables (allowance types, bonus tiers, APIT slabs, work schedules,
+  // banks, EPF zones) must be filled in before any payroll can run — that is
+  // the work in progress. The remaining payroll pages stay hidden until their
+  // numbers have been verified; their routes are left reachable by URL.
+  // Set to null to restore the full menu.
+  const PAYROLL_MENU_ALLOWLIST = ["Payroll Setup"];
 
   const groupedNav = navItems.reduce((acc, item) => {
-    if (HIDE_PAYROLL_MENU && item.group === "Payroll") return acc;
+    if (
+      PAYROLL_MENU_ALLOWLIST
+      && item.group === "Payroll"
+      && !PAYROLL_MENU_ALLOWLIST.includes(item.text)
+    ) return acc;
     if (!item.roles.includes(normalizedRole)) return acc;
     acc[item.group] = acc[item.group] || [];
     acc[item.group].push(item);
