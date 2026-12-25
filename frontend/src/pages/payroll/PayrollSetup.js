@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Box, Typography, Button, TextField, Alert, Chip, Dialog, DialogTitle,
   DialogContent, DialogActions, Switch, FormControlLabel, IconButton, Tooltip,
-  CircularProgress, Tabs, Tab, MenuItem, Badge, Paper, Stack, Divider,
+  CircularProgress, Tabs, Tab, MenuItem, Badge, Paper, Stack, Divider, Snackbar,
 } from '@mui/material';
 import AddIcon from '@mui/icons-material/Add';
 import EditIcon from '@mui/icons-material/EditOutlined';
@@ -416,6 +416,8 @@ export default function PayrollSetup() {
   const [edits, setEdits] = useState({});
   const [savingGrid, setSavingGrid] = useState(false);
   const [saveResult, setSaveResult] = useState(null);
+  const [savingRow, setSavingRow] = useState(null);
+  const [toast, setToast] = useState(null);
 
   const dirtyCount = Object.keys(edits).length;
 
@@ -581,6 +583,43 @@ export default function PayrollSetup() {
     } finally { setSaving(false); }
   };
 
+  // Save one employee's pending edits. Shares the bulk endpoint — it takes a
+  // rows[] of any length — so row and grid saves cannot diverge in behaviour.
+  const saveRow = async (rowId) => {
+    const def = resource;
+    const fields = edits[rowId];
+    if (!fields) return;
+
+    const row = { employee_id: Number(rowId) };
+    for (const [k, v] of Object.entries(fields)) {
+      if (!def.editableFields || def.editableFields.includes(k)) {
+        const col = def.columns.find((c) => c.key === k);
+        row[k] = col?.edit === 'number' ? (v === '' ? null : Number(v)) : v;
+      }
+    }
+
+    setSavingRow(rowId); setError('');
+    try {
+      const res = await api.post(def.saveEndpoint, { rows: [row] });
+      const { updated = 0, errors: rowErrors = [] } = res.data || {};
+      if (rowErrors.length) {
+        // Keep the edits so the value is not lost and can be corrected.
+        setToast({ severity: 'error', msg: `Save failed: ${rowErrors[0].error}` });
+      } else {
+        const name = rows.find((r) => String(r[def.idKey]) === String(rowId))?.fullname || 'Employee';
+        setEdits((prev) => {
+          const next = { ...prev };
+          delete next[rowId];
+          return next;
+        });
+        setToast({ severity: 'success', msg: `${name} saved.`, count: updated });
+        await fetchAll();
+      }
+    } catch (err) {
+      setToast({ severity: 'error', msg: err.response?.data?.error || 'Save failed.' });
+    } finally { setSavingRow(null); }
+  };
+
   const saveGrid = async () => {
     const def = resource;
     const payloadRows = Object.entries(edits).map(([id, fields]) => {
@@ -611,6 +650,9 @@ export default function PayrollSetup() {
         setEdits({});
       }
       setSaveResult({ updated, errors: rowErrors });
+      setToast(rowErrors.length
+        ? { severity: 'warning', msg: `Saved ${updated}, ${rowErrors.length} failed.` }
+        : { severity: 'success', msg: `Saved ${updated} employee${updated === 1 ? '' : 's'}.` });
       await fetchAll();
     } catch (err) {
       setError(err.response?.data?.error || 'Save failed — no changes were applied.');
@@ -675,6 +717,34 @@ export default function PayrollSetup() {
         };
       }),
       {
+        // Per-row save, so a single correction does not require finding the
+        // toolbar. Only enabled when that row actually has pending edits.
+        key: '_row_save', label: '', width: 80, align: 'center',
+        render: (row) => {
+          const id = row[resource.idKey];
+          const hasEdits = Boolean(edits[id]);
+          const busy = String(savingRow) === String(id);
+          return (
+            <Tooltip title={hasEdits ? 'Save this employee' : 'No changes'}>
+              <span>
+                <Button
+                  size="small"
+                  variant={hasEdits ? 'contained' : 'text'}
+                  disabled={!hasEdits || busy || savingGrid}
+                  onClick={() => saveRow(id)}
+                  sx={{ minWidth: 62, px: 1 }}
+                  startIcon={busy
+                    ? <CircularProgress size={13} color="inherit" />
+                    : <SaveIcon sx={{ fontSize: 15 }} />}
+                >
+                  {busy ? '' : 'Save'}
+                </Button>
+              </span>
+            </Tooltip>
+          );
+        },
+      },
+      {
         key: '_gaps_status', label: 'Payroll Ready', width: 200,
         render: (row) => {
           const id = row[resource.idKey];
@@ -689,7 +759,8 @@ export default function PayrollSetup() {
         },
       },
     ];
-  }, [resource, edits, savingGrid, setCell]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resource, edits, savingGrid, savingRow, setCell]);
 
   const columns = useMemo(() => (resource.inlineEdit ? inlineColumns : resource.readOnly ? resource.columns : [
     ...resource.columns,
@@ -955,6 +1026,26 @@ export default function PayrollSetup() {
           />
         </Box>
       </Paper>
+
+      {/* Save confirmation. Auto-hides on success; errors stay until dismissed
+          so a failed save is not missed. */}
+      <Snackbar
+        open={Boolean(toast)}
+        autoHideDuration={toast?.severity === 'error' ? null : 3000}
+        onClose={(_, reason) => { if (reason !== 'clickaway') setToast(null); }}
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}
+      >
+        {toast ? (
+          <Alert
+            severity={toast.severity}
+            variant="filled"
+            onClose={() => setToast(null)}
+            sx={{ boxShadow: 3 }}
+          >
+            {toast.msg}
+          </Alert>
+        ) : undefined}
+      </Snackbar>
 
       {/* ─── Add / Edit dialog ─────────────────────────────────────────── */}
       <Dialog open={Boolean(dialog)} onClose={() => !saving && setDialog(null)} maxWidth="sm" fullWidth>
