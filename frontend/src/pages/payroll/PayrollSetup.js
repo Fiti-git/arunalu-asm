@@ -8,6 +8,7 @@ import AddIcon from '@mui/icons-material/Add';
 import EditIcon from '@mui/icons-material/EditOutlined';
 import DeleteIcon from '@mui/icons-material/DeleteOutline';
 import RefreshIcon from '@mui/icons-material/Refresh';
+import SaveIcon from '@mui/icons-material/SaveOutlined';
 import WarningAmberIcon from '@mui/icons-material/WarningAmber';
 import CheckCircleOutlineIcon from '@mui/icons-material/CheckCircleOutline';
 import api from 'utils/api';
@@ -262,12 +263,17 @@ const RESOURCES = [
     key: 'employees',
     label: 'Employees',
     endpoint: '/payroll/financial-profiles/',
+    saveEndpoint: '/payroll/financial-profiles/bulk/',
     idKey: 'employee_id',
     title: (r) => r.fullname,
     why: 'Every employee needs a salary, EPF number and bank account before payroll can be run for them.',
     noCreate: true,
     noDelete: true,
-    readOnly: true,
+    inlineEdit: true,
+    // Only these reach the bulk endpoint; it ignores anything else. Salary and
+    // EPF live on Employee, bank details on the financial profile, but the
+    // endpoint splits them server-side so the grid treats them as one row.
+    editableFields: ['basic_salary', 'epf_number', 'bank_name', 'bank_code', 'bank_branch_code', 'bank_account_no'],
     outletFilter: true,
     outletParam: 'outlet_id',
     // "Ready" means nothing required is missing — that is the number that
@@ -284,41 +290,11 @@ const RESOURCES = [
           : <Typography variant="caption" color="text.disabled">—</Typography>),
       },
       { key: 'primary_outlet_name', label: 'Outlet', width: 140, sortKey: 'primary_outlet_name', filterKey: 'f_outlet', filterType: 'text' },
-      {
-        key: 'basic_salary', label: 'Basic', width: 110, align: 'right', sortKey: 'basic_salary',
-        render: (r) => (num(r.basic_salary)
-          ? money(r.basic_salary)
-          : <Typography variant="caption" color="error.main" fontWeight={600}>missing</Typography>),
-      },
-      {
-        key: 'epf_number', label: 'EPF No.', width: 120, sortKey: 'epf_number', filterKey: 'f_epf', filterType: 'text',
-        render: (r) => (r.epf_number
-          ? <Typography variant="caption">{r.epf_number}</Typography>
-          : <Typography variant="caption" color="error.main" fontWeight={600}>missing</Typography>),
-      },
-      {
-        key: 'bank_account_no', label: 'Bank A/C', width: 150, sortKey: 'bank_account_no',
-        render: (r) => (r.bank_account_no
-          ? <Typography variant="caption">{r.bank_account_no}</Typography>
-          : <Typography variant="caption" color="error.main" fontWeight={600}>missing</Typography>),
-      },
-      {
-        key: '_gaps', label: 'Payroll Ready', width: 230,
-        render: (r) => {
-          const gaps = employeeGaps(r);
-          return gaps.length === 0
-            ? <Chip size="small" color="success" label="Ready" sx={{ fontWeight: 600 }} />
-            : (
-              <Tooltip title={`Missing: ${gaps.join(', ')}`}>
-                <Chip
-                  size="small" color="error" variant="outlined"
-                  label={`${gaps.length} missing: ${gaps.join(', ')}`}
-                  sx={{ fontWeight: 600, maxWidth: 220 }}
-                />
-              </Tooltip>
-            );
-        },
-      },
+      { key: 'basic_salary', label: 'Basic', width: 130, align: 'right', sortKey: 'basic_salary', edit: 'number' },
+      { key: 'epf_number', label: 'EPF No.', width: 130, sortKey: 'epf_number', filterKey: 'f_epf', filterType: 'text', edit: 'text' },
+      { key: 'bank_code', label: 'Bank', width: 110, sortKey: 'bank_code', edit: 'text' },
+      { key: 'bank_branch_code', label: 'Branch', width: 100, sortKey: 'bank_branch_code', edit: 'text' },
+      { key: 'bank_account_no', label: 'Bank A/C', width: 160, sortKey: 'bank_account_no', edit: 'text' },
     ],
   },
   {
@@ -434,6 +410,30 @@ export default function PayrollSetup() {
   const [outlets, setOutlets] = useState([]);
   const [outletId, setOutletId] = useState('all');
 
+  // Inline grid editing: edits[employeeId][field] = value. Kept separate from
+  // the loaded rows so unsaved work is obvious and can be discarded wholesale,
+  // and so a refresh never silently drops changes without warning.
+  const [edits, setEdits] = useState({});
+  const [savingGrid, setSavingGrid] = useState(false);
+  const [saveResult, setSaveResult] = useState(null);
+
+  const dirtyCount = Object.keys(edits).length;
+
+  const setCell = useCallback((rowId, field, value, original) => {
+    setEdits((prev) => {
+      const row = { ...(prev[rowId] || {}) };
+      // Returning a cell to its loaded value clears it, so the dirty count
+      // reflects real changes rather than every cell that was touched.
+      const same = (original ?? '') === '' ? (value ?? '') === '' : String(original) === String(value);
+      if (same) delete row[field];
+      else row[field] = value;
+      const next = { ...prev };
+      if (Object.keys(row).length) next[rowId] = row;
+      else delete next[rowId];
+      return next;
+    });
+  }, []);
+
   const resource = RESOURCES[tab];
 
   // Load every resource once so the readiness strip is accurate for all tabs,
@@ -473,7 +473,32 @@ export default function PayrollSetup() {
       .catch(() => {});
   }, []);
 
-  useEffect(() => { setPage(1); setColumnFilters({}); setSortBy({ key: '', dir: 'asc' }); }, [tab]);
+  useEffect(() => { setPage(1); setColumnFilters({}); setSortBy({ key: '', dir: 'asc' }); setSaveResult(null); }, [tab]);
+
+  // Unsaved inline edits are easy to lose by navigating away; warn on reload
+  // and on in-app tab/outlet switches rather than discarding them silently.
+  useEffect(() => {
+    if (!dirtyCount) return undefined;
+    const onBeforeUnload = (e) => { e.preventDefault(); e.returnValue = ''; };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [dirtyCount]);
+
+  const guardedSetTab = (v) => {
+    if (dirtyCount && !window.confirm(
+      `You have unsaved changes to ${dirtyCount} employee${dirtyCount > 1 ? 's' : ''}. Discard them?`
+    )) return;
+    setEdits({});
+    setTab(v);
+  };
+
+  const guardedSetOutlet = (v) => {
+    if (dirtyCount && !window.confirm(
+      `You have unsaved changes to ${dirtyCount} employee${dirtyCount > 1 ? 's' : ''}. Discard them?`
+    )) return;
+    setEdits({});
+    setOutletId(v);
+  };
 
   const rows = useMemo(() => data[resource.key] || [], [data, resource.key]);
 
@@ -556,6 +581,42 @@ export default function PayrollSetup() {
     } finally { setSaving(false); }
   };
 
+  const saveGrid = async () => {
+    const def = resource;
+    const payloadRows = Object.entries(edits).map(([id, fields]) => {
+      const row = { employee_id: Number(id) };
+      for (const [k, v] of Object.entries(fields)) {
+        if (!def.editableFields || def.editableFields.includes(k)) {
+          // Numeric fields must post as a number or null; '' would be rejected.
+          const col = def.columns.find((c) => c.key === k);
+          row[k] = col?.edit === 'number' ? (v === '' ? null : Number(v)) : v;
+        }
+      }
+      return row;
+    });
+    if (!payloadRows.length) return;
+
+    setSavingGrid(true); setError(''); setSaveResult(null);
+    try {
+      const res = await api.post(def.saveEndpoint, { rows: payloadRows });
+      const { updated = 0, errors: rowErrors = [] } = res.data || {};
+      // Only clear the cells that actually saved, so failed rows keep their
+      // pending values for another attempt instead of being silently lost.
+      if (rowErrors.length) {
+        const failed = new Set(rowErrors.map((e) => String(e.employee_id)));
+        setEdits((prev) => Object.fromEntries(
+          Object.entries(prev).filter(([id]) => failed.has(id))
+        ));
+      } else {
+        setEdits({});
+      }
+      setSaveResult({ updated, errors: rowErrors });
+      await fetchAll();
+    } catch (err) {
+      setError(err.response?.data?.error || 'Save failed — no changes were applied.');
+    } finally { setSavingGrid(false); }
+  };
+
   const remove = async (row) => {
     const name = resource.title(row) || 'this entry';
     if (!window.confirm(`Deactivate "${name}"?`)) return;
@@ -568,7 +629,69 @@ export default function PayrollSetup() {
     }
   };
 
-  const columns = useMemo(() => (resource.readOnly ? resource.columns : [
+  // Inline-editable grid: turn `edit`-flagged columns into inputs bound to the
+  // edits map, and append a per-row status column.
+  const inlineColumns = useMemo(() => {
+    if (!resource.inlineEdit) return null;
+    return [
+      ...resource.columns.map((col) => {
+        if (!col.edit) return col;
+        return {
+          ...col,
+          render: (row) => {
+            const id = row[resource.idKey];
+            const pending = edits[id]?.[col.key];
+            const value = pending !== undefined ? pending : (row[col.key] ?? '');
+            const isDirty = pending !== undefined;
+            const isEmpty = value === '' || value == null
+              || (col.edit === 'number' && Number(value) === 0);
+            return (
+              <TextField
+                variant="standard"
+                size="small"
+                type={col.edit === 'number' ? 'number' : 'text'}
+                value={value}
+                placeholder={isEmpty ? 'missing' : ''}
+                onChange={(e) => setCell(id, col.key, e.target.value, row[col.key])}
+                disabled={savingGrid}
+                inputProps={{
+                  style: {
+                    textAlign: col.align === 'right' ? 'right' : 'left',
+                    fontSize: '0.8rem',
+                  },
+                }}
+                sx={{
+                  width: '100%',
+                  '& .MuiInput-input::placeholder': { color: 'error.main', opacity: 0.8, fontWeight: 600 },
+                  '& .MuiInput-root': {
+                    bgcolor: isDirty ? 'warning.light' : 'transparent',
+                    px: isDirty ? 0.5 : 0,
+                    borderRadius: 0.5,
+                  },
+                }}
+              />
+            );
+          },
+        };
+      }),
+      {
+        key: '_gaps_status', label: 'Payroll Ready', width: 200,
+        render: (row) => {
+          const id = row[resource.idKey];
+          // Evaluate readiness against pending edits so the chip responds as
+          // gaps are filled, before anything is saved.
+          const merged = { ...row, ...(edits[id] || {}) };
+          const gaps = employeeGaps(merged);
+          return gaps.length === 0
+            ? <Chip size="small" color="success" label="Ready" sx={{ fontWeight: 600 }} />
+            : <Chip size="small" color="error" variant="outlined"
+              label={`missing: ${gaps.join(', ')}`} sx={{ fontWeight: 600, maxWidth: 190 }} />;
+        },
+      },
+    ];
+  }, [resource, edits, savingGrid, setCell]);
+
+  const columns = useMemo(() => (resource.inlineEdit ? inlineColumns : resource.readOnly ? resource.columns : [
     ...resource.columns,
     // Per-employee resources report "Configured" vs "Default" instead of
     // active/inactive — an unconfigured row is a silent default, not a disabled
@@ -670,7 +793,7 @@ export default function PayrollSetup() {
               <Chip
                 key={r.key}
                 size="small"
-                onClick={() => setTab(i)}
+                onClick={() => guardedSetTab(i)}
                 label={`${r.label}: ${c == null ? '—' : c}`}
                 color={c == null ? 'default' : c === 0 ? 'warning' : 'success'}
                 variant={c ? 'outlined' : 'filled'}
@@ -696,7 +819,7 @@ export default function PayrollSetup() {
       <Paper variant="outlined" sx={{ borderRadius: 2, overflow: 'hidden' }}>
         <Tabs
           value={tab}
-          onChange={(_, v) => setTab(v)}
+          onChange={(_, v) => guardedSetTab(v)}
           variant="scrollable"
           scrollButtons="auto"
           sx={{ borderBottom: 1, borderColor: 'divider', px: 1 }}
@@ -727,12 +850,33 @@ export default function PayrollSetup() {
               {resource.outletFilter && (
                 <TextField
                   select size="small" label="Outlet" value={outletId}
-                  onChange={(e) => setOutletId(e.target.value)}
+                  onChange={(e) => guardedSetOutlet(e.target.value)}
                   sx={{ minWidth: 180 }}
                 >
                   <MenuItem value="all">All Outlets</MenuItem>
                   {outlets.map((o) => <MenuItem key={o.id} value={o.id}>{o.name}</MenuItem>)}
                 </TextField>
+              )}
+              {resource.inlineEdit && (
+                <>
+                  <Button
+                    size="small" variant="text" color="inherit"
+                    disabled={!dirtyCount || savingGrid}
+                    onClick={() => { setEdits({}); setSaveResult(null); }}
+                  >
+                    Discard
+                  </Button>
+                  <Button
+                    size="small" variant="contained"
+                    disabled={!dirtyCount || savingGrid}
+                    onClick={saveGrid}
+                    startIcon={savingGrid ? <CircularProgress size={15} color="inherit" /> : <SaveIcon />}
+                  >
+                    {savingGrid
+                      ? 'Saving…'
+                      : `Save${dirtyCount ? ` ${dirtyCount} row${dirtyCount > 1 ? 's' : ''}` : ''}`}
+                  </Button>
+                </>
               )}
               {!resource.noCreate && (
                 <Button
@@ -750,11 +894,29 @@ export default function PayrollSetup() {
 
           {/* Employee readiness breakdown — which gap blocks how many people,
               so the biggest fix is obvious before opening the table. */}
-          {resource.readOnly && rows.length > 0 && (() => {
-            const ready = rows.filter((r) => !employeeGaps(r).length).length;
-            const noSalary = rows.filter((r) => !num(r.basic_salary)).length;
-            const noEpf = rows.filter((r) => !r.epf_number).length;
-            const noBank = rows.filter((r) => !r.bank_account_no).length;
+          {saveResult && resource.inlineEdit && (
+            <Alert
+              severity={saveResult.errors?.length ? 'warning' : 'success'}
+              onClose={() => setSaveResult(null)}
+            >
+              Saved {saveResult.updated} employee{saveResult.updated === 1 ? '' : 's'}.
+              {saveResult.errors?.length > 0 && (
+                <> {saveResult.errors.length} row{saveResult.errors.length > 1 ? 's' : ''} failed and{' '}
+                  {saveResult.errors.length > 1 ? 'remain' : 'remains'} unsaved:{' '}
+                  {saveResult.errors.slice(0, 5).map((e) => `#${e.employee_id} (${e.error})`).join(', ')}
+                  {saveResult.errors.length > 5 && ` +${saveResult.errors.length - 5} more`}
+                </>
+              )}
+            </Alert>
+          )}
+
+          {(resource.readOnly || resource.inlineEdit) && rows.length > 0 && (() => {
+            // Count against pending edits so the banner tracks the grid live.
+            const merged = rows.map((r) => ({ ...r, ...(edits[r[resource.idKey]] || {}) }));
+            const ready = merged.filter((r) => !employeeGaps(r).length).length;
+            const noSalary = merged.filter((r) => !num(r.basic_salary)).length;
+            const noEpf = merged.filter((r) => !r.epf_number).length;
+            const noBank = merged.filter((r) => !r.bank_account_no).length;
             return (
               <Alert severity={ready === rows.length ? 'success' : 'warning'} sx={{ alignItems: 'center' }}>
                 <strong>{ready}</strong> of <strong>{rows.length}</strong> employees are payroll-ready
