@@ -67,6 +67,7 @@ const PayrollCompanyConfig = lazy(() => import('./pages/payroll/PayrollCompanyCo
 const EpfDirectory = lazy(() => import('./pages/payroll/EpfDirectory'));
 const ApitSlabs = lazy(() => import('./pages/payroll/ApitSlabs'));
 const GratuityReport = lazy(() => import('./pages/payroll/GratuityReport'));
+const PayrollSetup = lazy(() => import('./pages/payroll/PayrollSetup'));
 
 // Fingerprint Import
 const FingerprintHub = lazy(() => import('./pages/fingerprint/FingerprintHub'));
@@ -323,6 +324,9 @@ function App() {
           } />
           <Route path="/admin/payroll/report" element={
             <ProtectedRoute role={role} requiredRole="Admin"><Layout><PayrollReport /></Layout></ProtectedRoute>
+          } />
+          <Route path="/admin/payroll/setup" element={
+            <ProtectedRoute role={role} requiredRole="Admin"><Layout><PayrollSetup /></Layout></ProtectedRoute>
           } />
           <Route path="/admin/payroll/allowance-types" element={
             <ProtectedRoute role={role} requiredRole="Admin"><Layout><AllowanceTypes /></Layout></ProtectedRoute>

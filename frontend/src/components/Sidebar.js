@@ -126,6 +126,14 @@ function Sidebar({ sidebarOpen, onClose }) {
       feature: "payroll",
     },
     {
+      text: "Payroll Setup",
+      path: "/admin/payroll/setup",
+      roles: ["Admin"],
+      icon: <ToggleOnIcon />,
+      group: "Payroll",
+      feature: "payroll",
+    },
+    {
       text: "Work Schedules",
       path: "/admin/payroll/work-schedules",
       roles: ["Admin"],
@@ -315,7 +323,14 @@ function Sidebar({ sidebarOpen, onClose }) {
     },
   ];
 
+  // Payroll is not ready for client use yet — hide the whole group from every
+  // role until the rule tables (allowance types, bonus tiers, APIT slabs,
+  // work schedules) are seeded and payroll runs have been verified.
+  // Flip to false to restore the menu; routes themselves are left untouched.
+  const HIDE_PAYROLL_MENU = true;
+
   const groupedNav = navItems.reduce((acc, item) => {
+    if (HIDE_PAYROLL_MENU && item.group === "Payroll") return acc;
     if (!item.roles.includes(normalizedRole)) return acc;
     acc[item.group] = acc[item.group] || [];
     acc[item.group].push(item);

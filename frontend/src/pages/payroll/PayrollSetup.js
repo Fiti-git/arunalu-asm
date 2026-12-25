@@ -1,0 +1,597 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Box, Typography, Button, TextField, Alert, Chip, Dialog, DialogTitle,
+  DialogContent, DialogActions, Switch, FormControlLabel, IconButton, Tooltip,
+  CircularProgress, Tabs, Tab, MenuItem, Badge, Paper, Stack, Divider,
+} from '@mui/material';
+import AddIcon from '@mui/icons-material/Add';
+import EditIcon from '@mui/icons-material/EditOutlined';
+import DeleteIcon from '@mui/icons-material/DeleteOutline';
+import RefreshIcon from '@mui/icons-material/Refresh';
+import WarningAmberIcon from '@mui/icons-material/WarningAmber';
+import CheckCircleOutlineIcon from '@mui/icons-material/CheckCircleOutline';
+import api from 'utils/api';
+import { PageHeader, DataTable, applyClientFilters } from 'components/ui';
+
+/* ───────────────────────────────────────────────────────────────────────────
+ * Payroll Setup — one console for every payroll rule table.
+ *
+ * Replaces four separate pages (Allowance Types, Bonus Tiers, APIT Slabs,
+ * EPF/Bank Directory) and adds the lookup tables that had no UI at all.
+ *
+ * Each resource is described declaratively below; a single CRUD engine renders
+ * the table, the add/edit dialog and the delete action from that description,
+ * so adding a resource is a config entry, not another page.
+ *
+ * The readiness strip at the top exists because an empty rule table does not
+ * fail loudly — payroll silently computes zero tax, or defaults everyone to an
+ * 8-hour day. Surfacing "0 rows" is the whole point of this screen.
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+const num = (v) => (v == null || v === '' ? 0 : Number(v));
+const money = (v) => num(v).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+// ─── Field renderers ────────────────────────────────────────────────────────
+function Field({ def, value, onChange, disabled }) {
+  const common = {
+    size: 'small', fullWidth: true, disabled,
+    label: def.label + (def.required ? ' *' : ''),
+    value: value ?? '',
+    onChange: (e) => onChange(def.key, e.target.value),
+    helperText: def.help || ' ',
+  };
+
+  if (def.type === 'bool') {
+    return (
+      <FormControlLabel
+        control={
+          <Switch
+            size="small"
+            checked={Boolean(value)}
+            disabled={disabled}
+            onChange={(e) => onChange(def.key, e.target.checked)}
+          />
+        }
+        label={<Typography variant="body2">{def.label}</Typography>}
+      />
+    );
+  }
+
+  if (def.type === 'select') {
+    return (
+      <TextField {...common} select>
+        {(def.options || []).map((o) => (
+          <MenuItem key={o.value} value={o.value}>{o.label}</MenuItem>
+        ))}
+      </TextField>
+    );
+  }
+
+  if (def.type === 'number') {
+    return (
+      <TextField
+        {...common}
+        type="number"
+        // Keep '' distinct from 0: a blank optional cap must not post as 0.
+        onChange={(e) => onChange(def.key, e.target.value === '' ? '' : Number(e.target.value))}
+        inputProps={{ step: def.step ?? 'any' }}
+      />
+    );
+  }
+
+  return <TextField {...common} />;
+}
+
+// ─── Resource definitions ───────────────────────────────────────────────────
+// `why` explains the consequence of leaving the table empty — shown in the
+// readiness strip and the empty state, so the gap is self-describing.
+const RESOURCES = [
+  {
+    key: 'allowance-types',
+    label: 'Allowance Types',
+    endpoint: '/payroll/allowance-types/',
+    idKey: 'id',
+    title: (r) => r.name,
+    why: 'Without these, no allowance can be picked when calculating a payslip.',
+    empty: { name: '', calc_mode: 'FIXED', default_amount: 0, max_cap_amount: 0, is_active: true, notes: '' },
+    fields: [
+      { key: 'name', label: 'Name', type: 'text', required: true },
+      {
+        key: 'calc_mode', label: 'Calculation', type: 'select', required: true,
+        options: [
+          { value: 'FIXED', label: 'Fixed amount' },
+          { value: 'PERCENT', label: '% of basic salary' },
+        ],
+        help: 'Percent mode multiplies the basic salary.',
+      },
+      { key: 'default_amount', label: 'Default Amount / %', type: 'number', required: true },
+      { key: 'max_cap_amount', label: 'Max Cap', type: 'number', help: '0 = no cap. Only applies to percent mode.' },
+      { key: 'notes', label: 'Notes', type: 'text' },
+      { key: 'is_active', label: 'Active', type: 'bool' },
+    ],
+    columns: [
+      { key: 'name', label: 'Name', width: 190, sortKey: 'name', filterKey: 'f_name', filterType: 'text' },
+      {
+        key: 'calc_mode', label: 'Mode', width: 120,
+        render: (r) => <Chip size="small" variant="outlined" label={r.calc_mode === 'PERCENT' ? '% of basic' : 'Fixed'} />,
+      },
+      {
+        key: 'default_amount', label: 'Amount', width: 130, align: 'right',
+        render: (r) => (r.calc_mode === 'PERCENT' ? `${num(r.default_amount)}%` : money(r.default_amount)),
+      },
+      {
+        key: 'max_cap_amount', label: 'Cap', width: 110, align: 'right',
+        render: (r) => (num(r.max_cap_amount) ? money(r.max_cap_amount) : '—'),
+      },
+    ],
+  },
+  {
+    key: 'bonus-tiers',
+    label: 'Bonus Tiers',
+    endpoint: '/payroll/bonus-tiers/',
+    idKey: 'id',
+    title: (r) => r.label,
+    why: 'Without tiers, the attendance bonus is never awarded.',
+    empty: { label: 'Attendance Bonus', min_pct: 0, max_pct: 100, bonus_amount: 0, is_active: true },
+    // Overlapping bands silently award the first match — warn before saving.
+    validate: (form, rows) => {
+      const lo = num(form.min_pct); const hi = num(form.max_pct);
+      if (hi < lo) return 'Max % must be greater than or equal to Min %.';
+      const clash = (rows || []).find((r) =>
+        r.id !== form.id && r.is_active && num(r.min_pct) <= hi && num(r.max_pct) >= lo);
+      if (clash) return `Overlaps existing tier "${clash.label}" (${num(clash.min_pct)}–${num(clash.max_pct)}%).`;
+      return null;
+    },
+    fields: [
+      { key: 'label', label: 'Label', type: 'text', required: true },
+      { key: 'min_pct', label: 'Min Attendance %', type: 'number', required: true },
+      { key: 'max_pct', label: 'Max Attendance %', type: 'number', required: true },
+      { key: 'bonus_amount', label: 'Bonus Amount', type: 'number', required: true },
+      { key: 'is_active', label: 'Active', type: 'bool' },
+    ],
+    columns: [
+      { key: 'label', label: 'Label', width: 200, sortKey: 'label', filterKey: 'f_label', filterType: 'text' },
+      {
+        key: 'band', label: 'Attendance Band', width: 180, sortKey: 'min_pct',
+        render: (r) => `${num(r.min_pct)}% – ${num(r.max_pct)}%`,
+      },
+      {
+        key: 'bonus_amount', label: 'Bonus', width: 140, align: 'right', sortKey: 'bonus_amount',
+        render: (r) => money(r.bonus_amount),
+      },
+    ],
+  },
+  {
+    key: 'apit-slabs',
+    label: 'APIT (PAYE) Slabs',
+    endpoint: '/payroll/apit-slabs/',
+    idKey: 'id',
+    title: (r) => r.label || `${num(r.rate_pct)}%`,
+    why: 'Without slabs, PAYE tax is computed as zero for every employee.',
+    empty: { label: '', min_monthly: 0, max_monthly: '', rate_pct: 0, deduct_amount: 0, is_active: true },
+    validate: (form) => {
+      if (form.max_monthly !== '' && form.max_monthly != null
+        && num(form.max_monthly) < num(form.min_monthly)) {
+        return 'Max monthly must be greater than or equal to Min monthly.';
+      }
+      return null;
+    },
+    fields: [
+      { key: 'label', label: 'Label', type: 'text', help: 'e.g. "Up to 100,000"' },
+      { key: 'min_monthly', label: 'Min Monthly', type: 'number', required: true },
+      { key: 'max_monthly', label: 'Max Monthly', type: 'number', help: 'Leave blank for the top (open-ended) slab.' },
+      { key: 'rate_pct', label: 'Rate %', type: 'number', required: true },
+      { key: 'deduct_amount', label: 'Deduct Amount', type: 'number', help: 'Subtracted after applying the rate.' },
+      { key: 'is_active', label: 'Active', type: 'bool' },
+    ],
+    columns: [
+      { key: 'label', label: 'Label', width: 170, sortKey: 'label', filterKey: 'f_label', filterType: 'text' },
+      {
+        key: 'range', label: 'Monthly Range', width: 210, sortKey: 'min_monthly',
+        render: (r) => `${money(r.min_monthly)} – ${r.max_monthly == null || r.max_monthly === '' ? 'and above' : money(r.max_monthly)}`,
+      },
+      {
+        key: 'rate_pct', label: 'Rate', width: 90, align: 'right', sortKey: 'rate_pct',
+        render: (r) => `${num(r.rate_pct)}%`,
+      },
+      {
+        key: 'deduct_amount', label: 'Deduct', width: 120, align: 'right',
+        render: (r) => money(r.deduct_amount),
+      },
+    ],
+  },
+  {
+    key: 'banks',
+    label: 'Banks',
+    endpoint: '/payroll/lookups/banks/',
+    idKey: 'id',
+    title: (r) => r.name,
+    why: 'Without banks, the bank transfer export cannot resolve bank codes.',
+    empty: { code: '', name: '', is_active: true },
+    fields: [
+      { key: 'code', label: 'Bank Code', type: 'text', required: true },
+      { key: 'name', label: 'Bank Name', type: 'text', required: true },
+      { key: 'is_active', label: 'Active', type: 'bool' },
+    ],
+    columns: [
+      { key: 'code', label: 'Code', width: 110, sortKey: 'code', filterKey: 'f_code', filterType: 'text' },
+      { key: 'name', label: 'Bank Name', width: 280, sortKey: 'name', filterKey: 'f_name', filterType: 'text' },
+    ],
+  },
+  {
+    key: 'bank-branches',
+    label: 'Bank Branches',
+    endpoint: '/payroll/lookups/bank-branches/',
+    idKey: 'id',
+    title: (r) => r.name,
+    why: 'Branch codes are required on the bank transfer file.',
+    dependsOn: 'banks',
+    empty: { bank: '', code: '', name: '', is_active: true },
+    fields: [
+      {
+        key: 'bank', label: 'Bank', type: 'select', required: true,
+        optionsFrom: 'banks',
+      },
+      { key: 'code', label: 'Branch Code', type: 'text', required: true },
+      { key: 'name', label: 'Branch Name', type: 'text', required: true },
+      { key: 'is_active', label: 'Active', type: 'bool' },
+    ],
+    columns: [
+      { key: 'bank_name', label: 'Bank', width: 190, sortKey: 'bank_name', filterKey: 'f_bank', filterType: 'text' },
+      { key: 'code', label: 'Code', width: 110, sortKey: 'code', filterKey: 'f_code', filterType: 'text' },
+      { key: 'name', label: 'Branch Name', width: 250, sortKey: 'name', filterKey: 'f_name', filterType: 'text' },
+    ],
+  },
+  {
+    key: 'epf-zones',
+    label: 'EPF Zones',
+    endpoint: '/payroll/lookups/epf-zones/',
+    idKey: 'id',
+    title: (r) => r.name || r.code,
+    why: 'The EPF submission file is grouped by zone code.',
+    empty: { code: '', name: '', is_active: true },
+    fields: [
+      { key: 'code', label: 'Zone Code', type: 'text', required: true },
+      { key: 'name', label: 'Zone Name', type: 'text' },
+      { key: 'is_active', label: 'Active', type: 'bool' },
+    ],
+    columns: [
+      { key: 'code', label: 'Code', width: 110, sortKey: 'code', filterKey: 'f_code', filterType: 'text' },
+      { key: 'name', label: 'Zone Name', width: 280, sortKey: 'name', filterKey: 'f_name', filterType: 'text' },
+    ],
+  },
+];
+
+// ─── Main ───────────────────────────────────────────────────────────────────
+export default function PayrollSetup() {
+  const [tab, setTab] = useState(0);
+  const [data, setData] = useState({});       // key -> rows[]
+  const [counts, setCounts] = useState({});   // key -> active count
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [dialog, setDialog] = useState(null); // { resourceKey, form, isNew }
+  const [dialogError, setDialogError] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
+  const [columnFilters, setColumnFilters] = useState({});
+  const [sortBy, setSortBy] = useState({ key: '', dir: 'asc' });
+
+  const resource = RESOURCES[tab];
+
+  // Load every resource once so the readiness strip is accurate for all tabs,
+  // not just the visible one. Failures are per-resource, so one dead endpoint
+  // does not blank the whole console.
+  const fetchAll = useCallback(async () => {
+    setLoading(true); setError('');
+    const next = {}; const nextCounts = {}; const failed = [];
+    await Promise.all(RESOURCES.map(async (r) => {
+      try {
+        const res = await api.get(r.endpoint);
+        const rows = Array.isArray(res.data) ? res.data : (res.data?.results || []);
+        next[r.key] = rows;
+        nextCounts[r.key] = rows.filter((x) => x.is_active !== false).length;
+      } catch {
+        next[r.key] = [];
+        nextCounts[r.key] = null; // null = could not load, distinct from 0
+        failed.push(r.label);
+      }
+    }));
+    setData(next); setCounts(nextCounts);
+    if (failed.length) setError(`Could not load: ${failed.join(', ')}.`);
+    setLoading(false);
+  }, []);
+
+  useEffect(() => { fetchAll(); }, [fetchAll]);
+
+  useEffect(() => { setPage(1); setColumnFilters({}); setSortBy({ key: '', dir: 'asc' }); }, [tab]);
+
+  const rows = useMemo(() => data[resource.key] || [], [data, resource.key]);
+
+  // Resolve select options that reference another resource (e.g. branch → bank)
+  const fieldsWithOptions = useMemo(() => resource.fields.map((f) => {
+    if (!f.optionsFrom) return f;
+    const src = data[f.optionsFrom] || [];
+    return {
+      ...f,
+      options: src.map((o) => ({ value: o.id, label: o.name || o.code })),
+      help: src.length ? f.help : `Add a ${f.label.toLowerCase()} first.`,
+    };
+  }), [resource, data]);
+
+  const openNew = () => {
+    setDialogError('');
+    setDialog({ resourceKey: resource.key, isNew: true, form: { ...resource.empty } });
+  };
+
+  const openEdit = (row) => {
+    setDialogError('');
+    const form = { id: row[resource.idKey] };
+    for (const f of resource.fields) {
+      // FK fields serialize as an id or a nested object depending on endpoint.
+      const raw = row[f.key];
+      form[f.key] = raw && typeof raw === 'object' ? raw.id : raw ?? resource.empty[f.key];
+    }
+    setDialog({ resourceKey: resource.key, isNew: false, form });
+  };
+
+  const updateField = (key, value) =>
+    setDialog((d) => ({ ...d, form: { ...d.form, [key]: value } }));
+
+  const save = async () => {
+    const def = RESOURCES.find((r) => r.key === dialog.resourceKey);
+    const form = dialog.form;
+
+    const missing = def.fields
+      .filter((f) => f.required && (form[f.key] === '' || form[f.key] == null))
+      .map((f) => f.label);
+    if (missing.length) { setDialogError(`Required: ${missing.join(', ')}.`); return; }
+
+    if (def.validate) {
+      const msg = def.validate(form, data[def.key]);
+      if (msg) { setDialogError(msg); return; }
+    }
+
+    setSaving(true); setDialogError('');
+    try {
+      const { id, ...payload } = form;
+      // Blank optional numbers must post as null, not '' (DRF rejects '').
+      for (const f of def.fields) {
+        if (f.type === 'number' && payload[f.key] === '') payload[f.key] = null;
+      }
+      if (id) await api.patch(`${def.endpoint}${id}/`, payload);
+      else await api.post(def.endpoint, payload);
+      setDialog(null);
+      await fetchAll();
+    } catch (err) {
+      const body = err.response?.data;
+      setDialogError(
+        body?.error
+        || (body && typeof body === 'object' ? Object.entries(body).map(([k, v]) => `${k}: ${[].concat(v).join(' ')}`).join(' · ') : '')
+        || 'Save failed.'
+      );
+    } finally { setSaving(false); }
+  };
+
+  const remove = async (row) => {
+    const name = resource.title(row) || 'this entry';
+    if (!window.confirm(`Deactivate "${name}"?`)) return;
+    setError('');
+    try {
+      await api.delete(`${resource.endpoint}${row[resource.idKey]}/`);
+      await fetchAll();
+    } catch {
+      setError(`Failed to deactivate "${name}".`);
+    }
+  };
+
+  const columns = useMemo(() => ([
+    ...resource.columns,
+    {
+      key: 'is_active', label: 'Status', width: 110, align: 'center', sortKey: 'is_active',
+      render: (r) => (
+        <Chip
+          size="small"
+          label={r.is_active === false ? 'Inactive' : 'Active'}
+          color={r.is_active === false ? 'default' : 'success'}
+          variant={r.is_active === false ? 'outlined' : 'filled'}
+          sx={{ fontWeight: 600 }}
+        />
+      ),
+    },
+    {
+      key: '_actions', label: '', width: 90, align: 'center',
+      render: (r) => (
+        <Box sx={{ display: 'flex', gap: 0.25, justifyContent: 'center' }}>
+          <Tooltip title="Edit">
+            <IconButton size="small" color="primary" onClick={() => openEdit(r)}>
+              <EditIcon fontSize="small" />
+            </IconButton>
+          </Tooltip>
+          <Tooltip title="Deactivate">
+            <IconButton size="small" color="error" onClick={() => remove(r)}>
+              <DeleteIcon fontSize="small" />
+            </IconButton>
+          </Tooltip>
+        </Box>
+      ),
+    },
+  ]), [resource, data]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const filteredRows = useMemo(
+    () => applyClientFilters(rows, columns, columnFilters, sortBy),
+    [rows, columns, columnFilters, sortBy]
+  );
+  const pagedRows = useMemo(
+    () => filteredRows.slice((page - 1) * pageSize, page * pageSize),
+    [filteredRows, page, pageSize]
+  );
+
+  const gaps = RESOURCES.filter((r) => counts[r.key] === 0);
+
+  return (
+    <Box sx={{ width: '95%', mx: 'auto', mt: 4, display: 'flex', flexDirection: 'column', gap: 2 }}>
+      <PageHeader
+        title="Payroll Setup"
+        subtitle="Every payroll rule and lookup table in one place. Payroll cannot be run correctly until each of these is filled in."
+        actions={
+          <Tooltip title="Refresh all">
+            <span>
+              <IconButton onClick={fetchAll} disabled={loading} color="primary">
+                {loading ? <CircularProgress size={18} /> : <RefreshIcon />}
+              </IconButton>
+            </span>
+          </Tooltip>
+        }
+      />
+
+      {error && <Alert severity="error" onClose={() => setError('')}>{error}</Alert>}
+
+      {/* Readiness strip — an empty rule table fails silently at calculation
+          time, so it is called out here before anyone runs payroll. */}
+      <Paper variant="outlined" sx={{ p: 2, borderRadius: 2 }}>
+        <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 1.5 }}>
+          {gaps.length
+            ? <WarningAmberIcon fontSize="small" color="warning" />
+            : <CheckCircleOutlineIcon fontSize="small" color="success" />}
+          <Typography variant="subtitle2" fontWeight={700}>
+            {gaps.length
+              ? `${gaps.length} of ${RESOURCES.length} tables are empty — payroll is not ready`
+              : 'All rule tables have data'}
+          </Typography>
+        </Stack>
+        <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
+          {RESOURCES.map((r, i) => {
+            const c = counts[r.key];
+            return (
+              <Chip
+                key={r.key}
+                size="small"
+                onClick={() => setTab(i)}
+                label={`${r.label}: ${c == null ? '—' : c}`}
+                color={c == null ? 'default' : c === 0 ? 'warning' : 'success'}
+                variant={c ? 'outlined' : 'filled'}
+                sx={{ fontWeight: 600, cursor: 'pointer' }}
+              />
+            );
+          })}
+        </Box>
+        {gaps.length > 0 && (
+          <>
+            <Divider sx={{ my: 1.5 }} />
+            <Stack spacing={0.5}>
+              {gaps.map((g) => (
+                <Typography key={g.key} variant="caption" color="text.secondary">
+                  <strong>{g.label}</strong> — {g.why}
+                </Typography>
+              ))}
+            </Stack>
+          </>
+        )}
+      </Paper>
+
+      <Paper variant="outlined" sx={{ borderRadius: 2, overflow: 'hidden' }}>
+        <Tabs
+          value={tab}
+          onChange={(_, v) => setTab(v)}
+          variant="scrollable"
+          scrollButtons="auto"
+          sx={{ borderBottom: 1, borderColor: 'divider', px: 1 }}
+        >
+          {RESOURCES.map((r) => (
+            <Tab
+              key={r.key}
+              label={
+                <Badge
+                  color="warning"
+                  variant="dot"
+                  invisible={counts[r.key] !== 0}
+                  sx={{ '& .MuiBadge-dot': { right: -8, top: 2 } }}
+                >
+                  <Typography variant="body2" sx={{ textTransform: 'none', fontWeight: 600 }}>
+                    {r.label}
+                  </Typography>
+                </Badge>
+              }
+            />
+          ))}
+        </Tabs>
+
+        <Box sx={{ p: 2, display: 'flex', flexDirection: 'column', gap: 1.5 }}>
+          <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2 }}>
+            <Typography variant="caption" color="text.secondary">{resource.why}</Typography>
+            <Button
+              variant="contained"
+              size="small"
+              startIcon={<AddIcon />}
+              onClick={openNew}
+              disabled={Boolean(resource.dependsOn) && !(data[resource.dependsOn] || []).length}
+            >
+              Add {resource.label.replace(/s$/, '')}
+            </Button>
+          </Box>
+
+          {resource.dependsOn && !(data[resource.dependsOn] || []).length && (
+            <Alert severity="info">
+              Add at least one {resource.dependsOn.replace('-', ' ')} entry first.
+            </Alert>
+          )}
+
+          <DataTable
+            columns={columns}
+            rows={pagedRows}
+            getRowId={(r) => r[resource.idKey]}
+            loading={loading}
+            page={page}
+            pageSize={pageSize}
+            totalCount={filteredRows.length}
+            onPageChange={setPage}
+            onPageSizeChange={(n) => { setPageSize(n); setPage(1); }}
+            filters={columnFilters}
+            onFilterChange={(k, v) => {
+              const next = { ...columnFilters, [k]: v };
+              if (v === '' || v == null) delete next[k];
+              setColumnFilters(next); setPage(1);
+            }}
+            sortBy={sortBy}
+            onSortChange={(s) => { setSortBy(s); setPage(1); }}
+            emptyMessage={`No ${resource.label.toLowerCase()} yet — ${resource.why}`}
+          />
+        </Box>
+      </Paper>
+
+      {/* ─── Add / Edit dialog ─────────────────────────────────────────── */}
+      <Dialog open={Boolean(dialog)} onClose={() => !saving && setDialog(null)} maxWidth="sm" fullWidth>
+        {dialog && (() => {
+          const def = RESOURCES.find((r) => r.key === dialog.resourceKey);
+          const fields = def.key === resource.key ? fieldsWithOptions : def.fields;
+          return (
+            <>
+              <DialogTitle sx={{ pb: 1 }}>
+                {dialog.isNew ? `New ${def.label.replace(/s$/, '')}` : `Edit ${def.label.replace(/s$/, '')}`}
+              </DialogTitle>
+              <DialogContent dividers>
+                {dialogError && <Alert severity="error" sx={{ mb: 2 }}>{dialogError}</Alert>}
+                <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 1.5, pt: 0.5 }}>
+                  {fields.map((f) => (
+                    <Box key={f.key} sx={{ gridColumn: f.type === 'bool' || f.full ? '1 / -1' : 'auto' }}>
+                      <Field def={f} value={dialog.form[f.key]} onChange={updateField} disabled={saving} />
+                    </Box>
+                  ))}
+                </Box>
+              </DialogContent>
+              <DialogActions sx={{ px: 3, py: 2 }}>
+                <Button onClick={() => setDialog(null)} disabled={saving}>Cancel</Button>
+                <Button variant="contained" onClick={save} disabled={saving}
+                  startIcon={saving ? <CircularProgress size={16} color="inherit" /> : null}>
+                  {saving ? 'Saving…' : 'Save'}
+                </Button>
+              </DialogActions>
+            </>
+          );
+        })()}
+      </Dialog>
+    </Box>
+  );
+}
